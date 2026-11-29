@@ -1,47 +1,28 @@
 # Nirvana GTD Review
 
-Downloads your NirvanaHQ tasks as Markdown for morning or weekly review in Claude.
+Interactive daily/weekly GTD review in Claude, reading and (with confirmation) updating NirvanaHQ through the official Nirvana MCP connector.
 
 ## Setup
 
 ```
-pip install requests
-python nirvana_review.py
+claude mcp add --transport http nirvana https://mcp.nirvanahq.com/mcp
 ```
 
-First run: prompts for email + password, caches the authtoken in `~/.nirvana_review`.
+Then run `/mcp` in Claude Code and complete the OAuth sign-in for `nirvana`. No tokens or passwords are stored by this skill.
 
-If programmatic login fails → grab token from browser:
-1. Log in at https://app.nirvanahq.com
-2. DevTools → Network → any request to `api.nirvanahq.com`
-3. Copy the `authtoken` query param value when prompted
+Restart the session after adding the server so the `mcp__nirvana__*` tools load.
 
 ## Usage
 
-```
-# Daily review (default) — skips Someday/Maybe + Later
-python nirvana_review.py
+Say "daily review", "weekly review", "morning review" or "review my tasks". The skill:
 
-# Weekly review — includes Someday/Maybe + Later for Get Creative phase
-python nirvana_review.py --mode weekly
+1. Confirms the account (`whoami`) and pulls counts (`get_task_counts`).
+2. Fetches only the lists each section needs (inbox, overdue, focus, waiting, project next actions; weekly adds Someday/Later, stalled/blocked projects, areas).
+3. Walks through the review one section at a time.
+4. Saves a markdown checklist to `~/nirvana-review/YYYY-MM-DD-{mode}-checklist.md`.
+5. Offers to apply the decisions to Nirvana. Nothing is written without an explicit yes.
 
-# Custom output path
-python nirvana_review.py --output C:\Reviews\today.md
+## Tools used
 
-# Debug: also dump raw API JSON to latest-raw.json
-python nirvana_review.py --debug
-
-# Reset cached token (if expired)
-python nirvana_review.py --reset-token
-```
-
-Output saved to: `~/nirvana-review/YYYY-MM-DD-daily.md` (or `-weekly.md`)
-Stable pointer `~/nirvana-review/latest.md` is always updated.
-
-## In Claude
-
-Open Claude Code and run:
-```
-/review-nirvana
-```
-Or drag the output `.md` file into a Claude chat and say "Let's do my morning review."
+`whoami`, `get_task_counts`, `get_tasks`, `get_areas_contexts_people`, `update_tasks`, `create_tasks`.
+Writes require a plan with edit capability (`whoami` reports this).

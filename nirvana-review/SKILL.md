@@ -1,23 +1,65 @@
 ---
 name: nirvana-review
-description: Interactive GTD review session using NirvanaHQ task data. Fetches all tasks, then guides the user through inbox processing and system review one section at a time. Triggers on "weekly review", "daily review", "morning review", or "review my tasks".
+description: Interactive GTD review session using NirvanaHQ task data. Reads tasks from the Nirvana MCP connector, then guides the user through inbox processing and system review one section at a time. Triggers on "weekly review", "daily review", "morning review", or "review my tasks".
 ---
 
 ## Getting data
 
-Run the analysis script — it fetches, validates, and formats everything in one pass:
+Data comes from the Nirvana MCP connector (`https://mcp.nirvanahq.com/mcp`, tools named `mcp__nirvana__*`). If the tools are deferred, load them first with one ToolSearch call: `select:mcp__nirvana__whoami,mcp__nirvana__get_task_counts,mcp__nirvana__get_tasks,mcp__nirvana__get_areas_contexts_people,mcp__nirvana__update_tasks,mcp__nirvana__create_tasks`.
 
-```
-python {skill_base_dir}\scripts\analyse_tasks.py          # daily (default)
-python {skill_base_dir}\scripts\analyse_tasks.py weekly   # weekly
-```
+If the connector is not available, stop and tell the user to run `claude mcp add --transport http nirvana https://mcp.nirvanahq.com/mcp`, then authenticate via `/mcp`. Do not improvise another data source.
 
-`{skill_base_dir}` is shown in the skill header at the top of this file. The script:
-- Auto-fetches from NirvanaHQ if today's JSON is missing (token must be cached in `~/.nirvana_review`)
-- Detects and rejects raw API dumps — tells you to run `nirvana_review.py` first if needed
-- Outputs SNAPSHOT, INBOX, OVERDUE, DUE TODAY, PROJECT NEXT ACTIONS, STANDALONE in one read
+### Fetch sequence
 
-Read the script output and proceed. Do not query the JSON separately.
+Make independent calls in parallel. Never load notes in bulk (`include_notes` stays false); fetch a note only for the single item being discussed.
+
+**Both modes**
+
+1. `whoami` — confirm the account and that `update_tasks` / `create_tasks` are available.
+2. `get_task_counts` — gives the SNAPSHOT numbers and the exact query for each review check. Use the query it returns rather than writing your own, so counts and lists always agree.
+3. `get_tasks` `in:inbox -is:done`
+4. `get_tasks` `is:overdue -is:done` — each task carries `list` and `actionable`; split into actionable vs waiting from those.
+5. `get_tasks` `in:focus -is:done` — what is already starred, and why (`focus_reason`).
+6. `get_tasks` `is:project is:active -is:done -has:nextstep` — projects with no next action. (Without `-is:done`, completed-but-still-active projects appear.)
+7. `get_tasks` `has:project is:actionable -is:done group:project` — the one live next action per active project. In sequential projects only the first task is actionable, so this stays small. `get_tasks` hints mention matches in parked (inactive) projects; ignore them for a daily review.
+8. Single actions (no project) are NOT fetched wholesale — there are ~76 and the full list is far too big. For "Suggested Focus", query only what is needed, e.g. `is:single-action is:actionable due:<=today+7d`, or `is:single-action is:actionable time:<=30 energy:low` once the user states energy/time. Drill in on demand.
+
+**Size warning:** each task costs ~700 characters in the response. `in:next -is:done group:project` returns ~200 tasks (~157k characters) and overflows the tool-result limit. Never run broad list queries (`in:next`, `in:someday`) unfiltered; add `limit`, a filter, or `has:project is:actionable`.
+9. `get_tasks` `in:waiting -is:done` — all waiting items, not only overdue. Use `since:<=today-14` for chase candidates.
+
+**Weekly adds**
+
+- `get_tasks` `is:stalled -is:done` and `is:blocked -is:done`
+- `get_tasks` `is:project is:active -is:done` — full project list for Project Health and Horizons
+- `get_tasks` `in:someday -is:done` and `in:later -is:done` — ~98 someday items: page with `limit: 50` and `cursor`, or group by area
+- `get_areas_contexts_people` — real areas, contexts and people for the Horizons check and for tagging
+
+Follow `next_cursor` (pass it back as `cursor` with the same query) whenever `has_more` is true. Pages default to 200 tasks.
+
+### Reading the results
+
+- Present rows in the order given. Do not re-sort.
+- `list` = state (inbox, next, waiting, scheduled, someday, later). `time_minutes` is estimated minutes; `energy` is low/medium/high or null; `project` is null for single actions; `waiting_for` is the person.
+- Null `time_minutes` or `energy` means missing — flag it, don't guess.
+- Check `hints` in each response; they explain anything left out.
+- Do not re-query for data you already hold. Re-query only after writes, or to drill into one project (`project:"Name"`).
+- Use `today` from the response as the date; don't rely on the machine clock.
+
+---
+
+## Writing to Nirvana
+
+The connector can change real data. Rules:
+
+- **Never write during the review.** Collect decisions, produce the checklist, then offer to apply it (see Exit / output). Writes happen only after the user says yes to a specific batch.
+- Batch: one `update_tasks` / `create_tasks` call per section, not one per task.
+- `state: scheduled` requires a `startdate`. A start date is "when I'll do it"; a due date is a real deadline with a consequence. If unclear, ask which.
+- Moving an inbox task into a project (`parentid`) makes it a Next action; projects can never be in the inbox.
+- `waitingfor` is valid only with `state: waiting`.
+- `tags` are fully replaced per item. Read the item's current areas/contexts/people first and send the complete list.
+- "Done" is `completed: true`. Use `state: logbook` only if the user asks to archive. Use `state: trash` only if the user explicitly asks to delete (it is a soft delete).
+- Energy values: 0 routine, 1 low, 2 medium, 3 high. Time in minutes.
+- After applying, re-read what changed (or check the response) and report any item that failed. Say plainly what was not applied.
 
 ---
 
@@ -32,7 +74,7 @@ Ask which type at the start if not specified.
 
 ## Orientation
 
-From the SNAPSHOT section of the script output, present:
+From `get_task_counts` and the lists fetched, present:
 
 > **[date · mode]** X inbox · Y overdue (A actionable / B waiting) · Z due today · N active projects (M without next action) · N next actions
 
@@ -94,9 +136,9 @@ End with: **Total committed: Xh · energy profile (Xh high / Xh medium / Xh low)
 
 ## WEEKLY REVIEW
 
-### GET CLEAR (before running the script)
+### GET CLEAR (before presenting task data)
 
-Walk through this before presenting any task data:
+Fetching can happen in the background, but walk through this before presenting any task data:
 
 **Collect loose materials** — "Any paper, notes, receipts, or captured items not yet in the system?"
 **Empty your head** — Run a brief Incompletion Trigger sweep. Prompt across these categories (don't list them all — pick 5–7 that feel relevant and ask about them conversationally):
@@ -108,7 +150,7 @@ Capture anything surfaced to the inbox before proceeding.
 
 ---
 
-Then run the analysis script and proceed with GET CURRENT (sections 0–3 from Daily Review, but skip section 0 since we just did it) → GET CREATIVE (sections 7+).
+Then proceed with GET CURRENT (sections 0–3 from Daily Review, but skip section 0 since we just did it) → GET CREATIVE (sections 7+).
 
 ---
 
@@ -138,7 +180,7 @@ For projects with no next action: flag prominently and don't let them pass witho
 
 ### 4b. Horizons of Focus Alignment
 
-Check that the project list reflects Barry's higher horizons. Present this as a quick scan, not an interrogation — one or two pointed questions per horizon:
+Check that the project list reflects Barry's higher horizons. Use the real area names from `get_areas_contexts_people` and the open-item counts per area (each comes with a query) to see where nothing is active. Present this as a quick scan, not an interrogation — one or two pointed questions per horizon:
 
 **H3 (1–2 year goals):** Do the active projects collectively move the needle on his current goals (CTO of Optum UK, London Marathon, property goals, financial targets)? Any goal with no active project?
 
@@ -212,7 +254,7 @@ context: infer — #phone (call/ring/speak), #email (send/reply/message),
          Errands (shops/post office/physical errand)
 ```
 
-Infer context from the task title — don't ask unless genuinely ambiguous.
+Infer context from the task title — don't ask unless genuinely ambiguous. When applying changes, use the exact area/context/person names from `get_areas_contexts_people`; if the inferred context above doesn't exist there, use the closest real one or ask.
 
 ---
 
@@ -228,6 +270,12 @@ Infer context from the task title — don't ask unless genuinely ambiguous.
 
 "done" / "stop" / "output checklist" / "exit" → immediately generate and save the checklist. Partial reviews are valid.
 Auto-save after every 10 items processed — write the partial checklist to the output file so progress is preserved if the session is long.
+
+After saving, offer: "Apply these changes to Nirvana?" Do not apply anything without a yes.
+- Apply section by section, in this order: close/trash (only if the user said delete), inbox updates and moves, updates to existing tasks, new tasks, then Today's Plan stars (`starred: true`).
+- Show the batch (count and a one-line summary per item) and get confirmation per section, or a single "apply all" if the user gives it.
+- Skip anything unresolved ("Still in inbox", "Projects needing a next action" with no agreed action).
+- Append `applied` or `not applied: reason` to each section of the checklist file afterwards, so the file is a record of what actually changed.
 
 ---
 
